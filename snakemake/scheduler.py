@@ -28,7 +28,7 @@ from snakemake.executors.google_lifesciences import GoogleLifeSciencesExecutor
 from snakemake.executors.ga4gh_tes import TaskExecutionServiceExecutor
 from snakemake.exceptions import RuleException, WorkflowError, print_exception
 from snakemake.shell import shell
-from snakemake.common import async_run
+from snakemake.common import async_run, TBDString
 from snakemake.logging import logger
 
 from fractions import Fraction
@@ -886,6 +886,15 @@ class JobScheduler:
 
     def calc_resource(self, name, value):
         gres = self.global_resources[name]
+
+        if type(value) is TBDString:
+            raise WorkflowError(
+                "Job resource {name} was not computed successfully upon job execution. "
+                "This might have happened because a function computing the resource has thrown an exception.".format(
+                    name=name
+                )
+            )
+
         if value > gres:
             if name == "_cores":
                 name = "threads"
