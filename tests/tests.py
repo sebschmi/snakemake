@@ -3720,3 +3720,37 @@ def test_prepare_is_linear_in_the_number_of_inputs(mocker):
     mocker.patch.object(_IOFile, "__hash__", counting_hash)
     run(dpath("test_prepare_many_inputs"), cores=3)
     assert 0 < len(hashes) < 10 * 300
+
+
+def test_greedy_selector_does_not_compute_remaining_jobs(mocker):
+    # The remaining jobs (a walk over all unfinished jobs of the DAG, under the
+    # scheduler lock) are only used by the ILP selector. With the greedy
+    # selector they must not be computed in every scheduling pass.
+    from snakemake.scheduling.job_scheduler import JobScheduler
+
+    init = JobScheduler.__init__
+    remaining_jobs = JobScheduler.remaining_jobs.fget
+    remaining_jobs_calls = []
+    selected = []
+
+    def greedy_init(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        self._job_selector = self.job_selector_greedy
+
+    def count_remaining_jobs(self):
+        remaining_jobs_calls.append(None)
+        return remaining_jobs(self)
+
+    def record_selection(self, jobs):
+        result = job_selector(self, jobs)
+        selected.extend(result)
+        return result
+
+    job_selector = JobScheduler.job_selector
+    mocker.patch.object(JobScheduler, "__init__", greedy_init)
+    mocker.patch.object(JobScheduler, "remaining_jobs", property(count_remaining_jobs))
+    mocker.patch.object(JobScheduler, "job_selector", record_selection)
+    run(dpath("test_scheduler_blocked_wakeups"), cores=3, resources={"slots": 1})
+    assert len(selected) == 21
+    # only once, by the final check that all jobs have run
+    assert len(remaining_jobs_calls) == 1
