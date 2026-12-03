@@ -1,0 +1,12 @@
+rule all:
+    input:
+        expand("out/{i}.txt", i=range(20)),
+
+
+rule a:
+    output:
+        "out/{i}.txt",
+    resources:
+        slots=1,
+    shell:
+        "sleep 0.2; touch {output}"
