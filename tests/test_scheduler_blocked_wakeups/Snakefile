@@ -1,0 +1,22 @@
+rule all:
+    input:
+        expand("out/{i}.txt", i=range(20)),
+        expand("other/{i}.txt", i=range(1, 11)),
+
+
+# only one at a time fits into the global resource "slots"
+rule a:
+    output:
+        "out/{i}.txt",
+    resources:
+        slots=1,
+    shell:
+        "sleep 0.2; touch {output}"
+
+
+# finish one by one while jobs of rule a wait for the slot
+rule b:
+    output:
+        "other/{i}.txt",
+    shell:
+        "sleep $(( {wildcards.i} * 3 ))e-1; touch {output}"

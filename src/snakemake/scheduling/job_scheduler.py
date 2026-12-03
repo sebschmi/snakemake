@@ -54,6 +54,25 @@ _ERROR_MSG_ISSUE_823 = (
 )
 
 
+class _LazyJobList(Sequence):
+    """A job list that is only computed when a job selector uses it."""
+
+    def __init__(self, compute):
+        self._compute = compute
+        self._jobs = None
+
+    def _get(self):
+        if self._jobs is None:
+            self._jobs = self._compute()
+        return self._jobs
+
+    def __getitem__(self, index):
+        return self._get()[index]
+
+    def __len__(self):
+        return len(self._get())
+
+
 class DummyRateLimiter(ContextDecorator):
     async def __aenter__(self):
         return self
@@ -629,18 +648,27 @@ class JobScheduler(JobSchedulerExecutorInterface):
         for job in jobs:
             self.validate_job(job)
 
+        with self._lock:
+            # If no job fits into the free resources (e.g. while --jobs jobs
+            # are running), nothing can be selected. Return before the
+            # expensive steps below (input sizes, remaining jobs).
+            if not any(self._fits_free_resources(job) for job in jobs):
+                return []
+
         self.workflow.async_run(self.update_input_sizes(jobs))
 
         def run_selector(job_selector) -> Sequence[AbstractJob]:
             with self._lock:
                 if self.resources["_cores"] == 0:
                     return []
+                # Walks all jobs of the DAG; only the ILP selector needs it.
+                remaining_jobs = _LazyJobList(lambda: self.remaining_jobs)
                 selected = job_selector(
-                    jobs, self.remaining_jobs, self.resources, self._input_sizes
+                    jobs, remaining_jobs, self.resources, self._input_sizes
                 )
                 if selected is None:
                     selected = self.job_selector_greedy(
-                        jobs, self.remaining_jobs, self.resources, self._input_sizes
+                        jobs, remaining_jobs, self.resources, self._input_sizes
                     )
                 self.update_available_resources(selected)
             return selected
@@ -664,6 +692,15 @@ class JobScheduler(JobSchedulerExecutorInterface):
             self.job_rate_limiter.register_jobs(len(selected))
             self._rate_limited = len(selected) >= n_free_jobs
             return selected
+
+    def _fits_free_resources(self, job):
+        # must be called from within lock
+        res = job.scheduler_resources
+        return all(
+            res.get(name, 0) <= available
+            for name, available in self.resources.items()
+            if res.get(name, 0)
+        )
 
     def update_available_resources(self, selected_jobs):
         for name in self.global_resources:

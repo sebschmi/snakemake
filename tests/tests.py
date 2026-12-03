@@ -4001,6 +4001,80 @@ def test_delete_temp_fs():
     shutil.rmtree(outdir)
 
 
+def test_scheduler_does_not_spin_while_ready_jobs_are_blocked(mocker):
+    # Twenty jobs are ready at once, but only one at a time fits into the
+    # global resource "slots"; ten other jobs finish one by one meanwhile and
+    # wake up the scheduler. While the others wait, the scheduler must not
+    # wake up ever more often, and a pass in which no ready job fits must not
+    # compute the remaining jobs of the DAG.
+    from snakemake.scheduling.job_scheduler import JobScheduler
+
+    remaining_jobs = JobScheduler.remaining_jobs.fget
+    job_selector = JobScheduler.job_selector
+    remaining_jobs_calls = []
+    passes = []
+
+    def count_remaining_jobs(self):
+        remaining_jobs_calls.append(None)
+        return remaining_jobs(self)
+
+    def record_pass(self, jobs):
+        calls_before = len(remaining_jobs_calls)
+        selected = job_selector(self, jobs)
+        passes.append((len(selected), len(remaining_jobs_calls) - calls_before))
+        return selected
+
+    mocker.patch.object(JobScheduler, "remaining_jobs", property(count_remaining_jobs))
+    mocker.patch.object(JobScheduler, "job_selector", record_pass)
+    start = time.time()
+    run(
+        dpath("test_scheduler_blocked_wakeups"),
+        cores=20,
+        resources={"slots": 1},
+        max_jobs_per_timespan=MaxJobsPerTimespan(1000, "1s"),
+    )
+    elapsed = time.time() - start
+    # one pass per finished job, plus one per second for the rate limiter
+    assert len(passes) <= 31 + elapsed + 5, passes
+    assert not [
+        computed for selected, computed in passes if not selected and computed
+    ], passes
+
+
+def test_greedy_selector_does_not_compute_remaining_jobs(mocker):
+    # The remaining jobs (a walk over all unfinished jobs of the DAG, under the
+    # scheduler lock) are only used by the ILP selector. With the greedy
+    # selector they must not be computed in every scheduling pass.
+    from snakemake.scheduling.job_scheduler import JobScheduler
+
+    init = JobScheduler.__init__
+    remaining_jobs = JobScheduler.remaining_jobs.fget
+    remaining_jobs_calls = []
+    selected = []
+
+    def greedy_init(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        self._job_selector = self.job_selector_greedy
+
+    def count_remaining_jobs(self):
+        remaining_jobs_calls.append(None)
+        return remaining_jobs(self)
+
+    def record_selection(self, jobs):
+        result = job_selector(self, jobs)
+        selected.extend(result)
+        return result
+
+    job_selector = JobScheduler.job_selector
+    mocker.patch.object(JobScheduler, "__init__", greedy_init)
+    mocker.patch.object(JobScheduler, "remaining_jobs", property(count_remaining_jobs))
+    mocker.patch.object(JobScheduler, "job_selector", record_selection)
+    run(dpath("test_scheduler_blocked_wakeups"), cores=3, resources={"slots": 1})
+    assert len(selected) == 31
+    # only once, by the final check that all jobs have run
+    assert len(remaining_jobs_calls) == 1
+
+
 def test_prepare_is_linear_in_the_number_of_inputs(mocker):
     # Preparing a job used to check each input file against the outputs of
     # all of its dependencies (quadratic in the number of inputs; minutes for
