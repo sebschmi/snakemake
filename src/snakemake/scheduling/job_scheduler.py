@@ -572,9 +572,13 @@ class JobScheduler(JobSchedulerExecutorInterface):
             self.failed.add(job)
 
     def exit_gracefully(self, *args):
-        with self._lock:
-            self._user_kill = "graceful"
-        self._open_jobs.release()
+        # This is the SIGTERM handler. It runs in the main thread, which may
+        # hold self._lock (or the internal lock of self._open_jobs) at that
+        # moment. Both locks are not reentrant, so taking either of them here
+        # can deadlock. Setting the flag is atomic, and the scheduler loop is
+        # woken up from a separate thread.
+        self._user_kill = "graceful"
+        self._schedule_reevalutation(0)
 
     def job_selector(self, jobs):
         for job in jobs:
