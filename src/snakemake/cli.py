@@ -588,9 +588,9 @@ def get_argument_parser(profiles=None):
         metavar="N",
         type=int,
         help=(
-            "In cluster/cloud mode, use at most N cores of the host machine in parallel "
-            "(default: number of CPU cores of the host). The cores are used to execute "
-            "local rules. This option is ignored when not in cluster/cloud mode."
+            "In cluster/cloud mode, use at most N cores of the host machine in parallel. "
+            "The cores are used to execute local rules. This option is ignored when not "
+            "in cluster/cloud mode."
         ),
     )
     group_exec.add_argument(
