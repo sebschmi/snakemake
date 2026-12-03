@@ -11,7 +11,9 @@ import operator
 import hashlib
 import inspect
 import shutil
+import signal
 import sys
+import threading
 from tempfile import NamedTemporaryFile
 from typing import Any, Callable, List, Mapping, Optional, Tuple
 import uuid
@@ -77,6 +79,30 @@ def dict_to_key_value_args(
     return items
 
 
+def _raise_keyboard_interrupt(signum, frame):
+    raise KeyboardInterrupt()
+
+
+class _Runner(asyncio.Runner):
+    def run(self, coro, *, context=None):
+        # asyncio.Runner.run() replaces Python's default SIGINT handler with one
+        # that only cancels the running task. Snakemake runs its coroutines
+        # synchronously, so the cancellation takes effect only at the next
+        # await, and not at all if the coroutine finishes first: the first
+        # Ctrl-C was deferred or lost. Keep raising KeyboardInterrupt at once,
+        # as outside of coroutines (asyncio.Runner leaves other handlers alone).
+        if (
+            threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        ):
+            signal.signal(signal.SIGINT, _raise_keyboard_interrupt)
+            try:
+                return super().run(coro, context=context)
+            finally:
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+        return super().run(coro, context=context)
+
+
 def async_runner(loop_factory=None, executor=None):
     """
     Creates a new async Runner after checking we are outside of a running event loop.
@@ -129,7 +155,7 @@ def async_runner(loop_factory=None, executor=None):
             asyncio.set_event_loop(loop)
             return loop
 
-    return asyncio.Runner(loop_factory=loop_factory)
+    return _Runner(loop_factory=loop_factory)
 
 
 def async_run(coroutine):

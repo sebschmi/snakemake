@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from snakemake.cli import parse_set_resources
 from io import StringIO
 from snakemake.profiles import ProfileConfigFileParser
+import subprocess
+import sys
 import textwrap
 import pytest
 
@@ -300,3 +302,35 @@ def test_job_rate_limiter_time_until_free(monkeypatch):
     now[0] = 110.0
     assert limiter.get_free_jobs() == 1
     assert limiter.time_until_free() == 4
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs SIGINT")
+def test_sigint_interrupts_a_running_coroutine():
+    # Snakemake runs coroutines synchronously (e.g. Job.prepare() of a local
+    # job). A Ctrl-C while one of them runs must interrupt it at once, not be
+    # deferred to its next await or lost when it finishes without one.
+    script = textwrap.dedent("""
+        import os, signal, threading, time
+        from snakemake.common.misc import async_run
+
+        async def busy():
+            end = time.time() + 10
+            while time.time() < end:
+                pass
+
+        threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT)).start()
+        start = time.time()
+        try:
+            async_run(busy())
+        except KeyboardInterrupt:
+            print(time.time() - start)
+        else:
+            print("not interrupted")
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() != "not interrupted"
+    # interrupted after 0.5 s, not after the coroutine ended (10 s)
+    assert float(result.stdout) < 5
