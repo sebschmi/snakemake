@@ -1,0 +1,14 @@
+rule all:
+    input:
+        expand("x/{i}.txt", i=range(300)),
+    output:
+        "all.txt",
+    shell:
+        "cat {input} | wc -l > {output}"
+
+
+rule a:
+    output:
+        "x/{i}.txt",
+    shell:
+        "echo {wildcards.i} > {output}"
