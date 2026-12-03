@@ -130,6 +130,10 @@ class JobScheduler(JobSchedulerExecutorInterface):
         if workflow.global_resources["_nodes"].value is not None:
             # Do not restrict cores locally if nodes are used (i.e. in case of cluster/cloud submission).
             self.global_resources["_cores"] = sys.maxsize
+            # Instead, local jobs share the --local-cores of the host.
+            local_cores = workflow.resource_settings.local_cores
+            if local_cores is not None:
+                self.global_resources["_local_cores"] = local_cores
         # register job count resource (always initially unrestricted)
         self.global_resources["_job_count"] = sys.maxsize
 

@@ -73,6 +73,10 @@ class Executor(RealExecutor):
         self.use_threads = self.workflow.execution_settings.use_threads
         self.keepincomplete = self.workflow.execution_settings.keep_incomplete
         cores = self.workflow.resource_settings.cores
+        local_cores = self.workflow.resource_settings.local_cores
+        if not self.workflow.local_exec and local_cores is not None:
+            # This executor runs the local jobs of a cluster/cloud execution.
+            cores = local_cores
 
         # Zero thread jobs do not need a thread, but they occupy additional workers.
         # Hence we need to reserve additional workers for them.
