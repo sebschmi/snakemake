@@ -3998,3 +3998,43 @@ def test_delete_temp_fs():
         temp_file
     ), "temp file was not removed in main working directory"
     shutil.rmtree(outdir)
+
+
+def test_scheduler_does_not_spin_while_ready_jobs_are_blocked(mocker):
+    # Twenty jobs are ready at once, but only one at a time fits into the
+    # global resource "slots"; ten other jobs finish one by one meanwhile and
+    # wake up the scheduler. While the others wait, the scheduler must not
+    # wake up ever more often, and a pass in which no ready job fits must not
+    # compute the remaining jobs of the DAG.
+    from snakemake.scheduling.job_scheduler import JobScheduler
+
+    remaining_jobs = JobScheduler.remaining_jobs.fget
+    job_selector = JobScheduler.job_selector
+    remaining_jobs_calls = []
+    passes = []
+
+    def count_remaining_jobs(self):
+        remaining_jobs_calls.append(None)
+        return remaining_jobs(self)
+
+    def record_pass(self, jobs):
+        calls_before = len(remaining_jobs_calls)
+        selected = job_selector(self, jobs)
+        passes.append((len(selected), len(remaining_jobs_calls) - calls_before))
+        return selected
+
+    mocker.patch.object(JobScheduler, "remaining_jobs", property(count_remaining_jobs))
+    mocker.patch.object(JobScheduler, "job_selector", record_pass)
+    start = time.time()
+    run(
+        dpath("test_scheduler_blocked_wakeups"),
+        cores=20,
+        resources={"slots": 1},
+        max_jobs_per_timespan=MaxJobsPerTimespan(1000, "1s"),
+    )
+    elapsed = time.time() - start
+    # one pass per finished job, plus one per second for the rate limiter
+    assert len(passes) <= 31 + elapsed + 5, passes
+    assert not [
+        computed for selected, computed in passes if not selected and computed
+    ], passes

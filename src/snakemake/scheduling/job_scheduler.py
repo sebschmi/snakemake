@@ -620,6 +620,13 @@ class JobScheduler(JobSchedulerExecutorInterface):
         for job in jobs:
             self.validate_job(job)
 
+        with self._lock:
+            # If no job fits into the free resources (e.g. while --jobs jobs
+            # are running), nothing can be selected. Return before the
+            # expensive steps below (input sizes, remaining jobs).
+            if not any(self._fits_free_resources(job) for job in jobs):
+                return []
+
         self.workflow.async_run(self.update_input_sizes(jobs))
 
         def run_selector(job_selector) -> Sequence[AbstractJob]:
@@ -655,6 +662,15 @@ class JobScheduler(JobSchedulerExecutorInterface):
             self.job_rate_limiter.register_jobs(len(selected))
             self._rate_limited = len(selected) >= n_free_jobs
             return selected
+
+    def _fits_free_resources(self, job):
+        # must be called from within lock
+        res = job.scheduler_resources
+        return all(
+            res.get(name, 0) <= available
+            for name, available in self.resources.items()
+            if res.get(name, 0)
+        )
 
     def update_available_resources(self, selected_jobs):
         for name in self.global_resources:
