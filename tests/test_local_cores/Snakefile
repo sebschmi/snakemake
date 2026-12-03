@@ -1,0 +1,17 @@
+localrules:
+    all,
+    a,
+
+
+rule all:
+    input:
+        expand("out/{i}.txt", i=range(8)),
+
+
+rule a:
+    output:
+        "out/{i}.txt",
+    log:
+        "times/{i}.txt",
+    shell:
+        "date +%s.%N > {log}; sleep 1; date +%s.%N >> {log}; touch {output}"

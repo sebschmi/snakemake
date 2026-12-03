@@ -1,0 +1,4 @@
+#!/bin/bash
+# not used, all jobs are local
+echo $RANDOM
+sh $1
