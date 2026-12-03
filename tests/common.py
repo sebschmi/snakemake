@@ -257,6 +257,7 @@ def run(
     check_results: bool | None = None,
     cores: int = 3,
     nodes: int | None = None,
+    local_cores: int | None = None,
     set_pythonpath: bool = True,
     cleanup: bool = True,
     config=dict(),
@@ -471,6 +472,7 @@ def run(
                     resource_settings=settings.ResourceSettings(
                         cores=cores,
                         nodes=nodes,
+                        local_cores=local_cores,
                         overwrite_resource_scopes=(
                             ResourceScopes(overwrite_resource_scopes)
                             if overwrite_resource_scopes is not None

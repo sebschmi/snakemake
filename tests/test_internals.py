@@ -334,3 +334,39 @@ def test_sigint_interrupts_a_running_coroutine():
     assert result.stdout.strip() != "not interrupted"
     # interrupted after 0.5 s, not after the coroutine ended (10 s)
     assert float(result.stdout) < 5
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs SIGTERM")
+def test_sigterm_while_scheduler_lock_is_held():
+    # The SIGTERM handler runs in the main thread, which holds the scheduler
+    # lock most of the time while it selects jobs. The handler must not try to
+    # take that lock again, otherwise Snakemake hangs forever.
+    script = textwrap.dedent("""
+        import os, signal, threading
+        from snakemake.scheduling.job_scheduler import JobScheduler
+
+        scheduler = JobScheduler.__new__(JobScheduler)
+        scheduler._lock = threading.Lock()
+        scheduler._open_jobs = threading.Semaphore(0)
+        scheduler._user_kill = None
+        signal.signal(signal.SIGTERM, scheduler.exit_gracefully)
+        with scheduler._lock:
+            os.kill(os.getpid(), signal.SIGTERM)
+            # the handler runs here, while the lock is held
+            for _ in range(1000):
+                pass
+        assert scheduler._user_kill == "graceful"
+        assert scheduler._open_jobs.acquire(timeout=10)
+        print("handled")
+        """)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("SIGTERM handler deadlocked on the scheduler lock")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "handled"

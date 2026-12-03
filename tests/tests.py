@@ -41,6 +41,7 @@ from .conftest import (
     ON_MACOS,
 )
 
+from snakemake_interface_executor_plugins.registry import ExecutorPluginRegistry
 from snakemake_interface_executor_plugins.settings import (
     SharedFSUsage,
 )
@@ -3998,3 +3999,71 @@ def test_delete_temp_fs():
         temp_file
     ), "temp file was not removed in main working directory"
     shutil.rmtree(outdir)
+
+
+def test_prepare_is_linear_in_the_number_of_inputs(mocker):
+    # Preparing a job used to check each input file against the outputs of
+    # all of its dependencies (quadratic in the number of inputs; minutes for
+    # an aggregate job with 10^5 inputs). Count the hashes of input files
+    # while the aggregate job with 300 inputs is prepared.
+    from snakemake.io import _IOFile
+    from snakemake.jobs import Job
+
+    prepare = Job.prepare
+    iofile_hash = _IOFile.__hash__
+    preparing = threading.Event()
+    hashes = []
+
+    async def counting_prepare(self):
+        if self.rule.name != "all":
+            return await prepare(self)
+        preparing.set()
+        try:
+            return await prepare(self)
+        finally:
+            preparing.clear()
+
+    def counting_hash(self):
+        if preparing.is_set():
+            hashes.append(None)
+        return iofile_hash(self)
+
+    mocker.patch.object(Job, "prepare", counting_prepare)
+    mocker.patch.object(_IOFile, "__hash__", counting_hash)
+    run(dpath("test_prepare_many_inputs"), cores=3)
+    assert 0 < len(hashes) < 10 * 300
+
+
+def _max_concurrent_jobs(times_dir):
+    events = []
+    for f in Path(times_dir).iterdir():
+        start, end = map(float, f.read_text().split())
+        events.extend([(start, 1), (end, -1)])
+    running = peak = 0
+    for _, step in sorted(events):
+        running += step
+        peak = max(peak, running)
+    return peak
+
+
+@skip_on_windows
+@pytest.mark.parametrize("local_cores,expected", [(2, 2), (8, 8)])
+def test_local_cores_limit_local_jobs_in_cluster_mode(local_cores, expected):
+    # Eight local jobs of one thread each, in cluster mode: --local-cores 2
+    # runs two at a time, --local-cores 8 runs all eight at once (the local
+    # executor's thread pool used to be sized by --cores, here 1).
+    plugin = ExecutorPluginRegistry().get_plugin("cluster-generic")
+    tmpdir = run(
+        dpath("test_local_cores"),
+        executor="cluster-generic",
+        executor_settings=plugin.settings_cls(submit_cmd="./qsub"),
+        cores=1,
+        nodes=10,
+        local_cores=local_cores,
+        check_results=False,
+        cleanup=False,
+    )
+    try:
+        assert _max_concurrent_jobs(Path(tmpdir) / "times") == expected
+    finally:
+        shutil.rmtree(tmpdir)

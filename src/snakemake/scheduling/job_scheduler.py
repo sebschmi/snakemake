@@ -111,6 +111,10 @@ class JobScheduler(JobSchedulerExecutorInterface):
         if workflow.global_resources["_nodes"].value is not None:
             # Do not restrict cores locally if nodes are used (i.e. in case of cluster/cloud submission).
             self.global_resources["_cores"] = sys.maxsize
+            # Instead, local jobs share the --local-cores of the host.
+            local_cores = workflow.resource_settings.local_cores
+            if local_cores is not None:
+                self.global_resources["_local_cores"] = local_cores
         # register job count resource (always initially unrestricted)
         self.global_resources["_job_count"] = sys.maxsize
 
@@ -611,9 +615,14 @@ class JobScheduler(JobSchedulerExecutorInterface):
             self.failed.add(job)
 
     def exit_gracefully(self, *args):
-        with self._lock:
-            self._user_kill = "graceful"
-        self._open_jobs.release()
+        # This is the SIGTERM handler. It runs in the main thread, which may
+        # hold self._lock (or the internal lock of self._open_jobs) at that
+        # moment. Both locks are not reentrant, so taking either of them here
+        # can deadlock. Setting the flag is atomic, and the scheduler loop is
+        # woken up from a separate thread.
+        self._user_kill = "graceful"
+        # not _schedule_reevalutation(), which takes self._lock
+        threading.Thread(target=self._open_jobs.release, daemon=True).start()
 
     def job_selector(self, jobs):
         """Select the jobs to run, within the free resources and the rate limit."""
