@@ -4001,6 +4001,39 @@ def test_delete_temp_fs():
     shutil.rmtree(outdir)
 
 
+def test_prepare_is_linear_in_the_number_of_inputs(mocker):
+    # Preparing a job used to check each input file against the outputs of
+    # all of its dependencies (quadratic in the number of inputs; minutes for
+    # an aggregate job with 10^5 inputs). Count the hashes of input files
+    # while the aggregate job with 300 inputs is prepared.
+    from snakemake.io import _IOFile
+    from snakemake.jobs import Job
+
+    prepare = Job.prepare
+    iofile_hash = _IOFile.__hash__
+    preparing = threading.Event()
+    hashes = []
+
+    async def counting_prepare(self):
+        if self.rule.name != "all":
+            return await prepare(self)
+        preparing.set()
+        try:
+            return await prepare(self)
+        finally:
+            preparing.clear()
+
+    def counting_hash(self):
+        if preparing.is_set():
+            hashes.append(None)
+        return iofile_hash(self)
+
+    mocker.patch.object(Job, "prepare", counting_prepare)
+    mocker.patch.object(_IOFile, "__hash__", counting_hash)
+    run(dpath("test_prepare_many_inputs"), cores=3)
+    assert 0 < len(hashes) < 10 * 300
+
+
 def _max_concurrent_jobs(times_dir):
     events = []
     for f in Path(times_dir).iterdir():
