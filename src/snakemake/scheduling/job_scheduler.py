@@ -54,6 +54,25 @@ _ERROR_MSG_ISSUE_823 = (
 )
 
 
+class _LazyJobList(Sequence):
+    """A job list that is only computed when a job selector uses it."""
+
+    def __init__(self, compute):
+        self._compute = compute
+        self._jobs = None
+
+    def _get(self):
+        if self._jobs is None:
+            self._jobs = self._compute()
+        return self._jobs
+
+    def __getitem__(self, index):
+        return self._get()[index]
+
+    def __len__(self):
+        return len(self._get())
+
+
 class DummyRateLimiter(ContextDecorator):
     async def __aenter__(self):
         return self
@@ -614,12 +633,14 @@ class JobScheduler(JobSchedulerExecutorInterface):
             with self._lock:
                 if self.resources["_cores"] == 0:
                     return []
+                # Walks all jobs of the DAG; only the ILP selector needs it.
+                remaining_jobs = _LazyJobList(lambda: self.remaining_jobs)
                 selected = job_selector(
-                    jobs, self.remaining_jobs, self.resources, self._input_sizes
+                    jobs, remaining_jobs, self.resources, self._input_sizes
                 )
                 if selected is None:
                     selected = self.job_selector_greedy(
-                        jobs, self.remaining_jobs, self.resources, self._input_sizes
+                        jobs, remaining_jobs, self.resources, self._input_sizes
                     )
                 self.update_available_resources(selected)
             return selected
