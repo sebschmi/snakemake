@@ -15,7 +15,7 @@ import functools
 
 from itertools import chain, filterfalse
 from operator import attrgetter
-from typing import Dict, Iterable, List, Optional, Sequence, Union
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Union
 from collections.abc import AsyncGenerator
 from abc import abstractmethod
 from snakemake import wrapper
@@ -822,9 +822,7 @@ class Job(
                 self.input,
                 wait_for_local=self.dag.workflow.keep_storage_local_at_runtime,
                 latency_wait=self.dag.workflow.execution_settings.latency_wait,
-                consider_local={
-                    f for f in self.input if self.is_pipe_or_service_input(f)
-                },
+                consider_local=self.pipe_or_service_input(),
             )
         except IOError as ex:
             raise WorkflowError(
@@ -912,6 +910,20 @@ class Job(
                     relative_source = os.path.relpath(source)
                     link = os.path.join(self.shadow_dir, relative_source)
                     os.symlink(source, link)
+
+    def pipe_or_service_input(self) -> Set[_IOFile]:
+        """Return the input files that are pipe or service outputs of a dependency.
+
+        Linear in the number of input files (calling is_pipe_or_service_input()
+        for each input file is quadratic).
+        """
+        return {
+            f
+            for dep, files in self.dag.dependencies[self].items()
+            if dep.pipe_or_service_output
+            for f in files
+            if f in dep.pipe_or_service_output
+        }
 
     def is_pipe_or_service_input(self, path) -> bool:
         for dep, files in self.dag.dependencies[self].items():
