@@ -124,6 +124,7 @@ class JobScheduler(JobSchedulerExecutorInterface):
         self._finished = False
         self._job_queue = None
         self._last_job_selection_empty = False
+        self._rate_limit_reevaluation_pending = False
         self._last_update_queue_input_jobs = 0
         self.submit_callback = self._noop
         self.finish_callback = self._proceed
@@ -226,6 +227,11 @@ class JobScheduler(JobSchedulerExecutorInterface):
                 # while not self._open_jobs.acquire(False):
                 #    time.sleep(1)
                 self._open_jobs.acquire()
+                # One pass handles all jobs that finished or failed so far.
+                # Consume the wake-ups of the others, so that a burst of
+                # finished jobs is not followed by one idle pass for each.
+                while self._open_jobs.acquire(blocking=False):
+                    pass
 
                 # obtain needrun and running jobs in a thread-safe way
                 with self._lock:
@@ -394,7 +400,7 @@ class JobScheduler(JobSchedulerExecutorInterface):
                     if self.job_rate_limiter is not None:
                         # need to reevaluate because after the timespan we can
                         # schedule more jobs again
-                        self._schedule_reevalutation(self.job_rate_limiter.timespan)
+                        self._schedule_rate_limit_reevaluation()
         except (KeyboardInterrupt, SystemExit):
             logger.info(
                 "Terminating processes on user request, this might take some time."
@@ -412,6 +418,21 @@ class JobScheduler(JobSchedulerExecutorInterface):
             delay,
             lambda: self._open_jobs.release(),
         ).start()
+
+    def _schedule_rate_limit_reevaluation(self) -> None:
+        # Keep at most one such timer pending. Otherwise every pass that finds
+        # ready jobs starts another timer, each timer causes another pass, and
+        # the number of passes per timespan grows with every finished job
+        # while jobs are ready but cannot be selected.
+        if self._rate_limit_reevaluation_pending:
+            return
+        self._rate_limit_reevaluation_pending = True
+
+        def reevaluate():
+            self._rate_limit_reevaluation_pending = False
+            self._open_jobs.release()
+
+        threading.Timer(self.job_rate_limiter.timespan, reevaluate).start()
 
     def _finish_jobs(self):
         # must be called from within lock
@@ -580,6 +601,13 @@ class JobScheduler(JobSchedulerExecutorInterface):
         for job in jobs:
             self.validate_job(job)
 
+        with self._lock:
+            # If no job fits into the free resources (e.g. while --jobs jobs
+            # are running), nothing can be selected. Return before the
+            # expensive steps below (input sizes, remaining jobs).
+            if not any(self._fits_free_resources(job) for job in jobs):
+                return []
+
         self.workflow.async_run(self.update_input_sizes(jobs))
 
         def run_selector(job_selector) -> Sequence[AbstractJob]:
@@ -613,6 +641,15 @@ class JobScheduler(JobSchedulerExecutorInterface):
             # update job rate limiter
             self.job_rate_limiter.register_jobs(len(selected))
             return selected
+
+    def _fits_free_resources(self, job):
+        # must be called from within lock
+        res = job.scheduler_resources
+        return all(
+            res.get(name, 0) <= available
+            for name, available in self.resources.items()
+            if res.get(name, 0)
+        )
 
     def update_available_resources(self, selected_jobs):
         for name in self.global_resources:
