@@ -109,6 +109,14 @@ class AbstractJob(JobExecutorInterface, JobSchedulerInterface):
                     for k, v in self.resources.items()
                     if not isinstance(v, TBDString)
                 }
+                local_cores = self.dag.workflow.resource_settings.local_cores
+                if not self.dag.workflow.local_exec and local_cores is not None:
+                    # A local job in cluster/cloud mode: its threads count
+                    # against --local-cores (at most all of them, as with
+                    # --cores in local mode).
+                    res_dict["_local_cores"] = min(
+                        res_dict.get("_cores", 1), local_cores
+                    )
             else:
                 res_dict = {
                     k: v

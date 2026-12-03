@@ -41,6 +41,7 @@ from .conftest import (
     ON_MACOS,
 )
 
+from snakemake_interface_executor_plugins.registry import ExecutorPluginRegistry
 from snakemake_interface_executor_plugins.settings import (
     SharedFSUsage,
 )
@@ -4031,3 +4032,38 @@ def test_prepare_is_linear_in_the_number_of_inputs(mocker):
     mocker.patch.object(_IOFile, "__hash__", counting_hash)
     run(dpath("test_prepare_many_inputs"), cores=3)
     assert 0 < len(hashes) < 10 * 300
+
+
+def _max_concurrent_jobs(times_dir):
+    events = []
+    for f in Path(times_dir).iterdir():
+        start, end = map(float, f.read_text().split())
+        events.extend([(start, 1), (end, -1)])
+    running = peak = 0
+    for _, step in sorted(events):
+        running += step
+        peak = max(peak, running)
+    return peak
+
+
+@skip_on_windows
+@pytest.mark.parametrize("local_cores,expected", [(2, 2), (8, 8)])
+def test_local_cores_limit_local_jobs_in_cluster_mode(local_cores, expected):
+    # Eight local jobs of one thread each, in cluster mode: --local-cores 2
+    # runs two at a time, --local-cores 8 runs all eight at once (the local
+    # executor's thread pool used to be sized by --cores, here 1).
+    plugin = ExecutorPluginRegistry().get_plugin("cluster-generic")
+    tmpdir = run(
+        dpath("test_local_cores"),
+        executor="cluster-generic",
+        executor_settings=plugin.settings_cls(submit_cmd="./qsub"),
+        cores=1,
+        nodes=10,
+        local_cores=local_cores,
+        check_results=False,
+        cleanup=False,
+    )
+    try:
+        assert _max_concurrent_jobs(Path(tmpdir) / "times") == expected
+    finally:
+        shutil.rmtree(tmpdir)
