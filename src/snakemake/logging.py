@@ -13,7 +13,6 @@ import time
 import datetime
 import sys
 import os
-import threading
 from queue import Queue
 from functools import partial
 from typing import TYPE_CHECKING, Any, Mapping
@@ -441,7 +440,45 @@ class DefaultFilter:
         return True
 
 
-class ColorizingTextHandler(logging.StreamHandler):
+class InterruptSafeHandlerMixin:
+    """
+    Handler mixin: a KeyboardInterrupt never leaves the handler's lock held.
+
+    ``logging.Handler.handle`` calls ``emit`` under ``with self.lock:``. Since
+    Python 3.14, the exception of a signal handler (e.g. the KeyboardInterrupt
+    of a Ctrl-C) can be raised right after that statement acquired the lock,
+    before the statement can release it again
+    (https://github.com/python/cpython/issues/74174). The lock (an RLock) then
+    stays held by the interrupted thread: every other thread that logs through
+    the handler blocks forever. Release such a leaked lock before the exception
+    propagates.
+    """
+
+    def handle(self, record):
+        lock = self.lock
+        recursion_count = getattr(lock, "_recursion_count", None)
+        if recursion_count is None:
+            return super().handle(record)
+        depth = recursion_count()
+        try:
+            return super().handle(record)
+        except BaseException:
+            while recursion_count() > depth:
+                lock.release()
+            raise
+
+
+class InterruptSafeFileHandler(InterruptSafeHandlerMixin, logging.FileHandler):
+    pass
+
+
+class InterruptSafeQueueHandler(
+    InterruptSafeHandlerMixin, logging.handlers.QueueHandler
+):
+    pass
+
+
+class ColorizingTextHandler(InterruptSafeHandlerMixin, logging.StreamHandler):
     """
     Custom handler that combines colorization and Snakemake-specific formatting.
     """
@@ -478,7 +515,6 @@ class ColorizingTextHandler(logging.StreamHandler):
     ):
         super().__init__(stream=stream)
         self.last_msg_was_job_info = False
-        self._output_lock = threading.Lock()
         self.nocolor = nocolor or not self.can_color_tty()
 
         if formatter:
@@ -513,38 +549,39 @@ class ColorizingTextHandler(logging.StreamHandler):
     def emit(self, record: logging.LogRecord) -> None:
         """
         Emit a log message with custom formatting and color.
+
+        Called by ``handle`` with ``self.lock`` held. A KeyboardInterrupt or
+        SystemExit is not caught: a Ctrl-C that arrives while a message is
+        written must still stop Snakemake.
         """
 
-        with self._output_lock:
-            try:
-                event = get_event(record)
+        try:
+            event = get_event(record)
 
-                if event == LogEvent.JOB_INFO:
-                    if not self.last_msg_was_job_info:
-                        self.stream.write(
-                            "\n"
-                        )  # Add a blank line before a new job_info message
-                    self.last_msg_was_job_info = True
-                else:
-                    # Reset flag if the message is not a 'job_info'
-                    self.last_msg_was_job_info = False
-                formatted_message = self.format(record)
-                if (
-                    formatted_message is None
-                    or formatted_message == "None"
-                    or formatted_message == ""
-                ):
-                    return
-                # Apply color to the formatted message
-                self.stream.write(self.decorate(record, formatted_message))
-                self.stream.write(getattr(self, "terminator", "\n"))
-                self.flush()
-            except BrokenPipeError:
-                raise
-            except (KeyboardInterrupt, SystemExit):
-                pass  # Ignore exceptions for these cases, all errors have been handled before.
-            except Exception:
-                self.handleError(record)
+            if event == LogEvent.JOB_INFO:
+                if not self.last_msg_was_job_info:
+                    self.stream.write(
+                        "\n"
+                    )  # Add a blank line before a new job_info message
+                self.last_msg_was_job_info = True
+            else:
+                # Reset flag if the message is not a 'job_info'
+                self.last_msg_was_job_info = False
+            formatted_message = self.format(record)
+            if (
+                formatted_message is None
+                or formatted_message == "None"
+                or formatted_message == ""
+            ):
+                return
+            # Apply color to the formatted message
+            self.stream.write(self.decorate(record, formatted_message))
+            self.stream.write(getattr(self, "terminator", "\n"))
+            self.flush()
+        except BrokenPipeError:
+            raise
+        except Exception:
+            self.handleError(record)
 
     def decorate(self, record: logging.LogRecord, message: str) -> str:
         """
@@ -676,7 +713,7 @@ class LoggerManager:
                 respect_handler_level=True,
             )
             self.queue_listener.start()
-            self.logger.addHandler(logging.handlers.QueueHandler(self._queue))
+            self.logger.addHandler(InterruptSafeQueueHandler(self._queue))
 
         return has_stream_handler
 
@@ -711,7 +748,7 @@ class LoggerManager:
         )
 
     def _default_filehandler(self, logfile) -> logging.Handler:
-        logfile_handler = logging.FileHandler(logfile)
+        logfile_handler = InterruptSafeFileHandler(logfile)
         logfile_handler.setFormatter(self._default_formatter())
         logfile_handler.addFilter(self._default_filter())
         logfile_handler.setLevel(
