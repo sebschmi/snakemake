@@ -45,6 +45,9 @@ import sys
 import subprocess as sp
 import logging
 import logging.handlers
+import textwrap
+import threading
+from io import StringIO
 from collections import Counter
 from pathlib import Path
 from queue import Queue
@@ -661,3 +664,142 @@ def test_stop_closes_handlers():
         assert (
             len(handler.records) == 1
         ), f"Expected 1 record delivered to {desc} handler, got {len(handler.records)}"
+
+
+class _InterruptingStream:
+    """A stream whose write is interrupted by a Ctrl-C."""
+
+    def write(self, s):
+        raise KeyboardInterrupt()
+
+    def flush(self):
+        pass
+
+
+def _info_record(msg="test message"):
+    return logging.LogRecord("test", logging.INFO, __file__, 1, msg, None, None)
+
+
+def _lock_is_free(lock) -> bool:
+    """Whether another thread can take the lock (within 5 s)."""
+    result = []
+
+    def take():
+        if lock.acquire(timeout=5):
+            lock.release()
+            result.append(True)
+
+    t = threading.Thread(target=take)
+    t.start()
+    t.join()
+    return bool(result)
+
+
+def test_handler_reraises_keyboard_interrupt():
+    """A Ctrl-C while the stream handler writes a message must not be lost."""
+    from snakemake.logging import ColorizingTextHandler
+
+    handler = ColorizingTextHandler(stream=_InterruptingStream(), nocolor=True)
+    with pytest.raises(KeyboardInterrupt):
+        handler.handle(_info_record())
+    assert _lock_is_free(handler.lock)
+
+
+class _LeakingLock:
+    """An RLock whose acquisition is interrupted right after it took the lock.
+
+    This is what happens to ``with lock:`` (Python >= 3.14) or ``lock.acquire()``
+    followed by ``try:`` when a signal handler raises between the two
+    (https://github.com/python/cpython/issues/74174).
+    """
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._recursion_count = self._lock._recursion_count
+
+    def acquire(self, *args, **kwargs):
+        self._lock.acquire(*args, **kwargs)
+        raise KeyboardInterrupt()
+
+    def release(self):
+        self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+
+    def __exit__(self, *args):
+        self.release()
+
+
+def test_handlers_release_lock_after_interrupted_acquisition(tmp_path: Path):
+    from snakemake.logging import (
+        ColorizingTextHandler,
+        InterruptSafeFileHandler,
+        InterruptSafeQueueHandler,
+    )
+
+    handlers = [
+        ColorizingTextHandler(stream=StringIO(), nocolor=True),
+        InterruptSafeFileHandler(tmp_path / "log.txt"),
+        InterruptSafeQueueHandler(Queue(-1)),
+    ]
+    for handler in handlers:
+        handler.lock = _LeakingLock()
+        with pytest.raises(KeyboardInterrupt):
+            handler.handle(_info_record())
+        handler.lock = handler.lock._lock
+        assert _lock_is_free(handler.lock), type(handler).__name__
+        handler.close()
+
+
+@skip_on_windows
+def test_handler_under_sigint_storm():
+    """Interrupt ColorizingTextHandler.handle() by many SIGINTs.
+
+    No interrupt may leave the handler's lock held.
+    """
+    script = textwrap.dedent("""
+        import logging, os, signal, threading, time
+        from snakemake.logging import ColorizingTextHandler
+
+        class Null:
+            def write(self, s):
+                pass
+
+            def flush(self):
+                pass
+
+        # SIGINT is ignored if the tests were started in the background
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        handler = ColorizingTextHandler(stream=Null(), nocolor=True)
+        record = logging.LogRecord("x", logging.INFO, "f", 1, "m", None, None)
+        stop = threading.Event()
+
+        def spam():
+            while not stop.wait(0.0005):
+                os.kill(os.getpid(), signal.SIGINT)
+
+        threading.Thread(target=spam).start()
+        interrupts = leaks = 0
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                while time.monotonic() < deadline:
+                    handler.handle(record)
+            except KeyboardInterrupt:
+                interrupts += 1
+                if handler.lock._is_owned():
+                    leaks += 1
+                    while handler.lock._is_owned():
+                        handler.lock.release()
+        stop.set()
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        print(interrupts, leaks)
+        """)
+    result = sp.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr
+    interrupts, leaks = map(int, result.stdout.split())
+    assert interrupts > 100
+    assert leaks == 0
