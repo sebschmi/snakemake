@@ -5,7 +5,7 @@ __license__ = "MIT"
 
 import sys
 
-__version__ = "9.27.2+sls1"
+__version__ = "9.27.2+sls2"
 
 PIP_DEPLOYMENTS_PATH = ".snakemake/pip-deployments"
 
